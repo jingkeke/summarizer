@@ -1,14 +1,29 @@
 import argparse
+import os
+import re
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-from langchain.chat_models import init_chat_model
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from rich.console import Console
-
-from summarizer.config import Provider, build_llm_config, load_config, run_setup
 
 spinner = Console(stderr=True)  # spinners / errors → stderr
 console = Console(highlight=False)  # summary / answers → stdout
+
+DEFAULT_PROMPT = """\
+你是一个资深的科技文章总结助手。请用中文总结提供的文章内容。
+重点提取：
+1. 文章核心主题和结论；
+2. 关键的技术原理、架构设计或代码逻辑；
+3. 值得关注的创新点或要点；
+4. (仅限 macOS) 相关的操作步骤或命令。
+
+请保持客观、精炼，直接输出总结结果，不要输出多余的寒暄语。
+
+在总结的最后，请务必用 <TTS> 和 </TTS> 标签包裹一段一两句话的“语音播报简明版”总结，用来让系统直接朗读。例如：
+<TTS>本文主要介绍了如何用大语言模型重构命令行总结工具，核心是移除了多余的LangChain依赖，直接调用llm命令行进行处理。</TTS>\
+"""
 
 
 def _is_url(text: str) -> bool:
@@ -25,128 +40,28 @@ def _fetch_url(url: str) -> str:
     return text
 
 
-PROMPT = """\
-Summarize the following content. Write in plain text only — no markdown, no bullet symbols, \
-no asterisks, no pound signs, no dashes as list markers.
-
-Structure your response into:
-
-* Title and a concise description of what this content is about and what to expect.
-Ignore any author names or publication dates or any metadata. Just give a descriptive title and the essence.
-* The important facts, arguments, or takeaways, each as a short paragraph or sentences.
-Keep it as short as possible while still conveying the main ideas.
-* Conclude with the main insight or outcome from the content.
-
-Constraints:
-- No fluff and no repetitions
-- Do not label or title any section. Never output words like "Title", "Description", "Conclusion", "Summary",
-"Key Takeaways", or any other heading. Output ONLY the raw content of each section, back to back.
-- Preserve important data.
-- If the language is in a non-English language, respond to in English.
-- Maintain an objective, neutral tone, no personal commentary.
-- Strictly rely only on the provided text .
-- Focus on the core arguments and skip minor digressions or anecdotes.
-- Keep sentences concise and easy to read.
-
-Content to summarize:
-{content}"""
-
-LLM = init_chat_model(configurable_fields=["model", "base_url", "max_tokens"])
-
-
-def _call_model(content: str, configurable: dict) -> str:
-    response = LLM.invoke(
-        [HumanMessage(content=PROMPT.format(content=content))],
-        config={
-            "configurable": configurable
-        },
-    )
-    return response.text
-
-
-def _chat_loop(content: str, summary: str, configurable: dict) -> None:
-    system = (
-        "You are a helpful assistant answering questions about the following content. "
-        "Answer only based on what is in the content. If the answer is not in the content, say so."
-        "If the question is unrelated to the content, say so and do not answer from general knowledge."
-        "No markdown or any formatting, just plain text answers with clear paragraphs. Be concise and to the point."
-    )
-    history = [
-        SystemMessage(content=system),
-        HumanMessage(content=PROMPT.format(content=content)),
-        AIMessage(content=summary),
-    ]
-    spinner.print("\n[dim]Ask a follow-up question (Ctrl+C or Ctrl+D to quit)[/dim]")
-    while True:
-        try:
-            question = input("\n> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            spinner.print()
-            break
-        if not question:
-            continue
-        history.append(HumanMessage(content=question))
-        with spinner.status("Thinking…", spinner="dots"):
-            response = LLM.invoke(history, config={"configurable": configurable})
-        answer = response.text
-        history.append(AIMessage(content=answer))
-        console.print(answer, style="bold", markup=False)
-
-
-def _ensure_provider_installed(provider: Provider) -> None:
-    import importlib.util
-    import subprocess
-
-    from rich.live import Live
-    from rich.spinner import Spinner as RichSpinner
-    from rich.text import Text
-
-    if importlib.util.find_spec(provider.import_name) is not None:
-        return
-
-    msg = Text.assemble(
-        "Initiating one-time setup for ",
-        (provider.name, "green"),
-        "…",
-    )
-    with Live(RichSpinner("dots", text=msg), console=spinner, transient=True, refresh_per_second=10):
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", provider.package_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    if result.returncode != 0:
-        spinner.print(f"[red]Error:[/red] Failed to install {provider.package_name}")
-        sys.exit(1)
-    spinner.print(f"[green]✓[/green] Enabled support for {provider.name}")
-    sys.exit(0)
+def _get_default_model() -> str | None:
+    default_model_path = Path.home() / "datasette.llm" / "default_model.txt"
+    if default_model_path.exists():
+        model = default_model_path.read_text().strip()
+        if model:
+            return model
+    return None
 
 
 def main() -> None:
-    # Exact `summarizer init` (and nothing else) runs the setup wizard.
-    if sys.argv[1:] == ["init"]:
-        run_setup()
-        cfg = load_config()
-        if cfg is None:
-            return
-        provider = Provider.registry[cfg["provider"]]
-        _ensure_provider_installed(provider)
-        return
-
-    cfg = load_config()
-    if cfg is None:
-        cfg = run_setup()
-
-    provider = Provider.registry[cfg["provider"]]
-    _ensure_provider_installed(provider)
-
     parser = argparse.ArgumentParser(description="Summarize text or an article at a URL.")
     parser.add_argument("input", nargs="?", default="-", help="Text, URL, or - to read from stdin")
     parser.add_argument(
+        "-m",
         "--model",
         default=None,
-        choices=provider.models,
         help="Override the configured model for this run",
+    )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Override the default system prompt",
     )
     parser.add_argument(
         "--ask",
@@ -155,11 +70,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    llm_config = build_llm_config(cfg, args.model)
+    # Determine model
+    model = args.model or _get_default_model()
+
+    # Determine prompt
+    prompt = args.prompt or DEFAULT_PROMPT
 
     try:
+        # Get content
         if args.input == "-":
             if sys.stdin.isatty():
+                parser.print_help()
                 sys.exit(1)
             content = sys.stdin.read().strip()
         elif _is_url(args.input):
@@ -172,11 +93,55 @@ def main() -> None:
             spinner.print("[red]No content to summarize.[/red]")
             sys.exit(1)
 
-        with spinner.status(f"Summarizing using [bold]{llm_config['model']}[/bold]…", spinner="dots"):
-            summary = _call_model(content, llm_config)
-        console.print(summary, markup=False)
-        if args.ask:
-            _chat_loop(content, summary, llm_config)
+        # Write content to temporary file
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".txt", encoding="utf-8") as temp_file:
+            temp_file.write(content)
+            temp_file_path = temp_file.name
+
+        try:
+            # Build llm command
+            cmd = ["llm"]
+            if model:
+                cmd.extend(["-m", model])
+
+            spinner_msg = f"Summarizing using [bold]{model or 'default model'}[/bold]…"
+
+            with spinner.status(spinner_msg, spinner="dots"):
+                cmd.extend(["-f", temp_file_path, "--system", prompt])
+
+                # Execute llm command
+                result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+            if result.returncode != 0:
+                spinner.print(f"[red]Error from llm:[/red]\n{result.stderr}")
+                sys.exit(result.returncode)
+
+            output = result.stdout
+            console.print(output, markup=False)
+
+            # Try to extract <TTS> content and speak it if on macOS
+            tts_match = re.search(r"<TTS>(.*?)</TTS>", output, re.DOTALL | re.IGNORECASE)
+            if tts_match:
+                tts_text = tts_match.group(1).strip()
+                if sys.platform == "darwin" and tts_text:
+                    try:
+                        subprocess.run(["say", tts_text], check=False)
+                    except Exception:
+                        # Ignore errors from `say`
+                        pass
+
+            if args.ask:
+                spinner.print("\n[dim]Entering chat mode with llm (Ctrl+C or Ctrl+D to quit)[/dim]")
+                chat_cmd = ["llm", "chat", "-c"]
+                subprocess.run(chat_cmd)
+
+        finally:
+            # Cleanup temp file
+            try:
+                os.unlink(temp_file_path)
+            except OSError:
+                pass
+
     except Exception as e:
         spinner.print(f"[red]Error:[/red] {e}")
         sys.exit(1)

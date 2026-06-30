@@ -24,15 +24,8 @@ uv run pytest
 
 ## Design
 
-Config lives at `~/.config/summarizer/config.json` (dir `0700`, file `0600`) and is the sole source of credentials.
-For initial one-time setup, `run_setup()` drives the `questionary` arrow-key menus.
+The tool is a lightweight wrapper around the `llm` CLI (https://llm.datasette.io/).
+It extracts text from URLs using `trafilatura` and passes it to `llm` via temporary files.
 
-LLM Providers are modeled as a `Provider` abstract base class; each concrete provider (like Anthropic, Gemini and so on)
-is a subclass that self-registers into `Provider.registry` via `__init_subclass__`.
-
-To add a provider, define `Provider` subclass in `providers.py`. The `package_name` MUST correspond to a langchain package.
-For e.g. langchain-anthropic for Anthropic. It will be installed dynamically when needed via `_ensure_provider_installed`
-
-`cli.py`** — runtime logic: argument parsing, URL content extraction (trafilatura), the summarization prompt, model
-invocation via LangChain.
-The exact invocation `summarizer init` (no other args) runs the setup wizard.
+The default model is read from `~/datasette.llm/default_model.txt` if available.
+The default prompt is configured for tech article summarization and TTS extraction for macOS.
